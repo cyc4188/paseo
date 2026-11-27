@@ -176,39 +176,39 @@ jobs:
           echo "PASEO_SERVER_ID=$SERVER_ID" >> "$GITHUB_ENV"
           echo "PASEO_WORKSPACE_ID=$WORKSPACE_ID" >> "$GITHUB_ENV"
 
-      - name: Start Metro and prepare agent-device iOS runner
+      - name: Prepare agent-device iOS runner and run PR 9094 iOS Simulator verification
+        env:
+          VERIFY_PHASE: pr-9094
+          METRO_PORT: "8081"
         run: |
           AGENT_DEVICE_STATE_DIR="${PWD}/.dev/agent-device-e2e"
           echo "AGENT_DEVICE_STATE_DIR=$AGENT_DEVICE_STATE_DIR" >> "$GITHUB_ENV"
           mkdir -p "$AGENT_DEVICE_STATE_DIR"
 
+          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 180000
+
           (
             cd packages/app
-            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none CI=1 \
+            exec env APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
               npx expo start --port 8081 --localhost
-          ) > artifacts/metro-pr-9094.log 2>&1 &
-          echo "METRO_PID=$!" >> "$GITHUB_ENV"
+          ) </dev/null > artifacts/metro-pr-9094.log 2>&1 &
+          METRO_PID=$!
+          trap 'kill "$METRO_PID" 2>/dev/null || true' EXIT
 
-          for i in $(seq 1 60); do
+          for i in $(seq 1 90); do
             if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
-              echo "Metro is running!"
+              echo "Metro is running (PID $METRO_PID)!"
               break
             fi
             sleep 1
           done
-
-          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
-            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 180000
+          curl -fsS http://127.0.0.1:8081/status
 
           xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
-          sleep 10
+          sleep 5
 
-      - name: Run PR 9094 iOS Simulator verification
-        env:
-          VERIFY_PHASE: pr-9094
-          METRO_PORT: "8081"
-        run: |
-          node scripts/verify-pr-9094-ios.mjs
+          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" node scripts/verify-pr-9094-ios.mjs
 
       - name: Run before-fix control on same iOS Simulator
         env:
@@ -221,30 +221,29 @@ jobs:
             packages/app/src/components/zoomable-viewport/image-size.ts \
             packages/app/src/components/zoomable-viewport/image.tsx
 
-          kill "$METRO_PID" || true
-          sleep 2
           xcrun simctl terminate "$SIM_UDID" sh.paseo.debug || true
 
           (
             cd packages/app
-            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none CI=1 \
+            exec env APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
               npx expo start --clear --port 8081 --localhost
-          ) > artifacts/metro-before-fix.log 2>&1 &
+          ) </dev/null > artifacts/metro-before-fix.log 2>&1 &
           NEW_METRO_PID=$!
+          trap 'kill "$NEW_METRO_PID" 2>/dev/null || true' EXIT
 
-          for i in $(seq 1 60); do
+          for i in $(seq 1 90); do
             if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
-              echo "Metro (before-fix) is running!"
+              echo "Metro (before-fix) is running (PID $NEW_METRO_PID)!"
               break
             fi
             sleep 1
           done
+          curl -fsS http://127.0.0.1:8081/status
 
           xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
-          sleep 10
+          sleep 5
 
           node scripts/verify-pr-9094-ios.mjs
-          kill "$NEW_METRO_PID" || true
 
       - name: Upload screenshots and logs
         if: always()

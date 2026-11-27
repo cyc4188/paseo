@@ -143,11 +143,32 @@ async function ensureOnWorkspace() {
     ["open", "sh.paseo.debug", "--platform", "ios", "--udid", udid, "--session", session],
     { allowFail: true },
   );
-  await sleep(3000);
+  await sleep(2000);
   const firstSnap = takeSnapshot("00-initial");
   simScreenshot("00-initial");
   if (firstSnap) dismissTransientModals(firstSnap);
 
+  // Wait for Expo Dev Launcher to finish downloading and booting the JS bundle first.
+  const isDevLauncher = (snap) =>
+    nodes(snap).some(
+      (n) =>
+        (typeof n.role === "string" && n.role.includes("DevLauncher")) ||
+        n.label === "DEVELOPMENT SERVERS" ||
+        n.label === "Enter URL manually",
+    );
+
+  await waitForNode(
+    "js-bundle-loaded",
+    (snap) => {
+      if (isDevLauncher(snap)) return null;
+      return nodes(snap).length > 3 ? snap : null;
+    },
+    180_000,
+  );
+  simScreenshot("00b-bundle-loaded");
+  takeSnapshot("00b-bundle-loaded");
+
+  // Now open the workspace deep link
   openWorkspaceDeepLink();
   await sleep(2000);
 
