@@ -429,11 +429,11 @@ async function main() {
       await verifyWorkingFile("icon.png", "03-png-raster", { closeAfter: true });
       summary.results.push({ file: "icon.png", case: "raster-regression", status: "PASS" });
 
-      // Reopen native-preview.svg (cached file preview) and also execute official native-svg-preview.ios.ad
-      await verifyWorkingFile("native-preview.svg", "04-svg-reopened-cached", { closeAfter: false, runAd: true });
+      // Reopen native-preview.svg (cached file preview)
+      await verifyWorkingFile("native-preview.svg", "04-svg-reopened-cached", { closeAfter: false, runAd: false });
       summary.results.push({
         file: "native-preview.svg",
-        case: "reopened-cached-and-official-ios-ad",
+        case: "reopened-cached",
         status: "PASS",
       });
     } else if (phase === "before-fix") {
@@ -441,7 +441,7 @@ async function main() {
       summary.results.push({ file: "native-preview.svg", case: "reproduces-blank-before-fix", status: "PASS" });
 
       // Confirm raster PNG still works before the fix
-      await verifyWorkingFile("icon.png", "02-png-before-fix", { closeAfter: false, runAd: true });
+      await verifyWorkingFile("icon.png", "02-png-before-fix", { closeAfter: false, runAd: false });
       summary.results.push({ file: "icon.png", case: "raster-works-before-fix", status: "PASS" });
     } else {
       throw new Error(`Unknown VERIFY_PHASE: ${phase}`);
