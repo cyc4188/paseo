@@ -78,7 +78,15 @@ jobs:
           xcrun simctl bootstatus "$SIM_UDID" -b
           echo "Booted simulator $SIM_UDID"
 
+      - name: Restore cached PaseoDebug.app (if available)
+        id: cache-ios-app
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/paseo-ios-app
+          key: paseo-ios-app-${{ runner.os }}-${{ hashFiles('packages/app/package.json', 'package-lock.json', 'packages/app/app.config.js') }}
+
       - name: Prebuild and compile PaseoDebug for iOS Simulator
+        if: steps.cache-ios-app.outputs.cache-hit != 'true'
         env:
           APP_VARIANT: development
           EXPO_PUBLIC_LOCAL_DAEMON: localhost:6768
@@ -89,7 +97,6 @@ jobs:
           WORKSPACE=$(find ios -maxdepth 1 -name '*.xcworkspace' | head -n 1)
           echo "Using workspace: $WORKSPACE"
           DERIVED_DATA="${RUNNER_TEMP}/paseo-ios-derived"
-          echo "DERIVED_DATA=$DERIVED_DATA" >> "$GITHUB_ENV"
           xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme PaseoDebug \
@@ -99,6 +106,21 @@ jobs:
             build 2>&1 | tee ../../artifacts/xcodebuild.log | tail -n 100
           APP_PATH=$(find "$DERIVED_DATA/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name '*.app' | head -n 1)
           echo "Built app: $APP_PATH"
+          mkdir -p "${RUNNER_TEMP}/paseo-ios-app"
+          rm -rf "${RUNNER_TEMP}/paseo-ios-app/PaseoDebug.app"
+          cp -R "$APP_PATH" "${RUNNER_TEMP}/paseo-ios-app/PaseoDebug.app"
+
+      - name: Save PaseoDebug.app to cache
+        if: steps.cache-ios-app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/paseo-ios-app
+          key: ${{ steps.cache-ios-app.outputs.cache-primary-key }}
+
+      - name: Install PaseoDebug.app onto booted iOS Simulator
+        run: |
+          APP_PATH="${RUNNER_TEMP}/paseo-ios-app/PaseoDebug.app"
+          test -d "$APP_PATH"
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
           xcrun simctl spawn "$SIM_UDID" defaults write sh.paseo.debug EXDevMenuIsOnboardingFinished -bool YES
 
@@ -139,7 +161,7 @@ jobs:
             const client = createPaseoClient({ url: "ws://127.0.0.1:6768/ws" });
             await client.connect();
             const ws = await client.workspaces.open("/tmp/paseo-svg-workspace");
-            const dc = new DaemonClient({ url: "ws://127.0.0.1:6768/ws" });
+            const dc = new DaemonClient({ url: "ws://127.0.0.1:6768/ws", clientId: "verify-pr-9094" });
             await dc.connect();
             const status = await dc.getDaemonStatus().catch(() => null);
             const serverId = dc.getLastServerInfoMessage()?.serverId || status?.serverId || null;

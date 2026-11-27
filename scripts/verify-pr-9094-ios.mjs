@@ -151,9 +151,19 @@ async function ensureOnWorkspace() {
   openWorkspaceDeepLink();
   await sleep(2000);
 
+  let retriedLink = false;
   await waitForNode(
     "workspace-ready",
-    (snap) => findById(snap, "workspace-explorer-toggle") || findById(snap, "workspace-header-menu-trigger"),
+    (snap) => {
+      const ready = findById(snap, "workspace-explorer-toggle") || findById(snap, "workspace-header-menu-trigger");
+      if (ready) return ready;
+      const wsRow = findByText(snap, "paseo-svg-workspace");
+      if (wsRow && !retriedLink) {
+        retriedLink = true;
+        pressNode(wsRow, "workspace-row:paseo-svg-workspace");
+      }
+      return null;
+    },
     90_000,
   );
   simScreenshot("01-workspace-ready");
@@ -202,10 +212,6 @@ function runOfficialAdTest(caseName) {
     [
       "test",
       "packages/app/e2e/mobile/agent-device/native-svg-preview.ios.ad",
-      "--platform",
-      "ios",
-      "--udid",
-      udid,
       "--metro-port",
       metroPort,
       "--timeout",
