@@ -1,0 +1,233 @@
+name: Verify PR 9094 on iOS Simulator
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - verify-pr-9094-ios
+
+jobs:
+  verify-ios-svg:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout PR 9094 verification branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Record macOS, Xcode, and Simulator environment
+        run: |
+          mkdir -p artifacts
+          {
+            echo "=== sw_vers ==="
+            sw_vers
+            echo "=== xcodebuild -version ==="
+            xcodebuild -version
+            echo "=== available iOS runtimes ==="
+            xcrun simctl list runtimes ios
+            echo "=== available iPhone simulators ==="
+            xcrun simctl list devices available | grep -E "iOS|iPhone" | head -n 40
+            echo "=== node / npm / pod ==="
+            node -v
+            npm -v
+            pod --version || true
+          } | tee artifacts/env.txt
+
+      - name: Install dependencies and agent-device
+        run: |
+          node scripts/npm-retry.mjs ci
+          npm install -g agent-device
+          agent-device --version
+
+      - name: Build server and app workspace dependencies
+        run: |
+          npm run build:server-deps
+          npm run build:app-deps
+
+      - name: Boot iOS Simulator
+        run: |
+          SIM_JSON=$(xcrun simctl list devices available -j)
+          SIM_INFO=$(node -e '
+            const data = JSON.parse(process.argv[1]);
+            const entries = Object.entries(data.devices || {})
+              .filter(([runtime]) => runtime.includes("iOS"))
+              .sort(([a], [b]) => b.localeCompare(a));
+            let picked = null;
+            for (const [runtime, devices] of entries) {
+              picked = devices.find((d) => d.isAvailable && /iPhone 16 Pro$/.test(d.name))
+                || devices.find((d) => d.isAvailable && /iPhone .* Pro$/.test(d.name))
+                || devices.find((d) => d.isAvailable && /^iPhone\b/.test(d.name));
+              if (picked) {
+                console.log(JSON.stringify({ udid: picked.udid, name: picked.name, runtime }));
+                process.exit(0);
+              }
+            }
+            process.exit(1);
+          ' "$SIM_JSON")
+          echo "Picked simulator: $SIM_INFO" | tee -a artifacts/env.txt
+          SIM_UDID=$(node -e 'console.log(JSON.parse(process.argv[1]).udid)' "$SIM_INFO")
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          echo "Booted simulator $SIM_UDID"
+
+      - name: Prebuild and compile PaseoDebug for iOS Simulator
+        env:
+          APP_VARIANT: development
+          EXPO_PUBLIC_LOCAL_DAEMON: localhost:6768
+          CI: "1"
+        run: |
+          cd packages/app
+          npx expo prebuild --platform ios --non-interactive
+          WORKSPACE=$(find ios -maxdepth 1 -name '*.xcworkspace' | head -n 1)
+          echo "Using workspace: $WORKSPACE"
+          DERIVED_DATA="${RUNNER_TEMP}/paseo-ios-derived"
+          echo "DERIVED_DATA=$DERIVED_DATA" >> "$GITHUB_ENV"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme PaseoDebug \
+            -configuration Debug \
+            -destination "id=${SIM_UDID}" \
+            -derivedDataPath "$DERIVED_DATA" \
+            build 2>&1 | tee ../../artifacts/xcodebuild.log | tail -n 100
+          APP_PATH=$(find "$DERIVED_DATA/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name '*.app' | head -n 1)
+          echo "Built app: $APP_PATH"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl spawn "$SIM_UDID" defaults write sh.paseo.debug EXDevMenuIsOnboardingFinished -bool YES
+
+      - name: Prepare fixture workspace, start Paseo daemon, and seed workspace
+        run: |
+          WS_DIR="/tmp/paseo-svg-workspace"
+          rm -rf "$WS_DIR"
+          mkdir -p "$WS_DIR"
+          cp packages/app/e2e/mobile/fixtures/native-preview.svg "$WS_DIR/native-preview.svg"
+          cp packages/app/e2e/mobile/fixtures/native-preview-viewbox.svg "$WS_DIR/native-preview-viewbox.svg"
+          cp packages/app/assets/images/icon.png "$WS_DIR/icon.png"
+          git -C "$WS_DIR" init
+          git -C "$WS_DIR" config user.email "verify@example.com"
+          git -C "$WS_DIR" config user.name "Verify"
+          git -C "$WS_DIR" add .
+          git -C "$WS_DIR" commit -m "Add SVG and PNG fixtures"
+
+          PASEO_HOME="/tmp/paseo-verify-home"
+          rm -rf "$PASEO_HOME"
+          mkdir -p "$PASEO_HOME"
+          PASEO_HOME="$PASEO_HOME" PASEO_LISTEN="127.0.0.1:6768" PASEO_SKIP_DEV_SERVER_BUILD=1 \
+            ./scripts/dev-daemon.sh > artifacts/daemon.log 2>&1 &
+          echo "DAEMON_PID=$!" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:6768/api/health > artifacts/health.json 2>/dev/null; then
+              echo "Daemon healthy!"
+              cat artifacts/health.json
+              break
+            fi
+            sleep 1
+          done
+          test -s artifacts/health.json
+
+          SEED_OUT=$(node --input-type=module -e '
+            import { createPaseoClient } from "./packages/client/dist/index.js";
+            import { DaemonClient } from "./packages/client/dist/daemon-client.js";
+            const client = createPaseoClient({ url: "ws://127.0.0.1:6768/ws" });
+            await client.connect();
+            const ws = await client.workspaces.open("/tmp/paseo-svg-workspace");
+            const dc = new DaemonClient({ url: "ws://127.0.0.1:6768/ws" });
+            await dc.connect();
+            const status = await dc.getDaemonStatus().catch(() => null);
+            const serverId = dc.getLastServerInfoMessage()?.serverId || status?.serverId || null;
+            await dc.close();
+            await client.close();
+            if (!serverId) throw new Error("Failed to resolve serverId");
+            console.log(JSON.stringify({ serverId, workspaceId: ws.id }));
+          ')
+          echo "Seeded workspace: $SEED_OUT"
+          SERVER_ID=$(node -e 'console.log(JSON.parse(process.argv[1]).serverId)' "$SEED_OUT")
+          WORKSPACE_ID=$(node -e 'console.log(JSON.parse(process.argv[1]).workspaceId)' "$SEED_OUT")
+          echo "PASEO_SERVER_ID=$SERVER_ID" >> "$GITHUB_ENV"
+          echo "PASEO_WORKSPACE_ID=$WORKSPACE_ID" >> "$GITHUB_ENV"
+
+      - name: Start Metro and prepare agent-device iOS runner
+        run: |
+          AGENT_DEVICE_STATE_DIR="${PWD}/.dev/agent-device-e2e"
+          echo "AGENT_DEVICE_STATE_DIR=$AGENT_DEVICE_STATE_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$AGENT_DEVICE_STATE_DIR"
+
+          (
+            cd packages/app
+            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none CI=1 \
+              npx expo start --port 8081 --localhost
+          ) > artifacts/metro-pr-9094.log 2>&1 &
+          echo "METRO_PID=$!" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
+              echo "Metro is running!"
+              break
+            fi
+            sleep 1
+          done
+
+          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 180000
+
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+          sleep 10
+
+      - name: Run PR 9094 iOS Simulator verification
+        env:
+          VERIFY_PHASE: pr-9094
+          METRO_PORT: "8081"
+        run: |
+          node scripts/verify-pr-9094-ios.mjs
+
+      - name: Run before-fix control on same iOS Simulator
+        env:
+          VERIFY_PHASE: before-fix
+          METRO_PORT: "8081"
+        run: |
+          git remote add upstream https://github.com/getpaseo/paseo.git || true
+          git fetch --depth=1 upstream a7dbeadd5fcddabfa6901b5bf94300e0128b993c
+          git checkout a7dbeadd5fcddabfa6901b5bf94300e0128b993c -- \
+            packages/app/src/components/zoomable-viewport/image-size.ts \
+            packages/app/src/components/zoomable-viewport/image.tsx
+
+          kill "$METRO_PID" || true
+          sleep 2
+          xcrun simctl terminate "$SIM_UDID" sh.paseo.debug || true
+
+          (
+            cd packages/app
+            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none CI=1 \
+              npx expo start --clear --port 8081 --localhost
+          ) > artifacts/metro-before-fix.log 2>&1 &
+          NEW_METRO_PID=$!
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
+              echo "Metro (before-fix) is running!"
+              break
+            fi
+            sleep 1
+          done
+
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+          sleep 10
+
+          node scripts/verify-pr-9094-ios.mjs
+          kill "$NEW_METRO_PID" || true
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-9094-ios-verification
+          path: artifacts/
+          retention-days: 14

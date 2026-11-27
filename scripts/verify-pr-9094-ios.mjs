@@ -1,0 +1,325 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
+const udid = requiredEnv("SIM_UDID");
+const serverId = requiredEnv("PASEO_SERVER_ID");
+const workspaceId = requiredEnv("PASEO_WORKSPACE_ID");
+const metroPort = process.env.METRO_PORT || "8081";
+const artifactsDir = path.resolve(process.env.ARTIFACTS_DIR || path.join(repoRoot, "artifacts"));
+const phase = process.env.VERIFY_PHASE || "pr-9094";
+const stateDir = process.env.AGENT_DEVICE_STATE_DIR || path.join(repoRoot, ".dev/agent-device-e2e");
+const session = `svg-verify-${phase}`;
+
+fs.mkdirSync(artifactsDir, { recursive: true });
+
+function requiredEnv(name) {
+  const v = process.env[name]?.trim();
+  if (!v) throw new Error(`Missing required env: ${name}`);
+  return v;
+}
+
+function log(msg) {
+  console.log(`[verify:${phase}] ${new Date().toISOString()} ${msg}`);
+}
+
+function ad(args, { allowFail = false, timeout = 90_000 } = {}) {
+  const res = spawnSync("agent-device", args, {
+    cwd: repoRoot,
+    env: { ...process.env, AGENT_DEVICE_STATE_DIR: stateDir },
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.status !== 0 && !allowFail) {
+    throw new Error(
+      `agent-device ${args.join(" ")} failed (exit ${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`,
+    );
+  }
+  return res;
+}
+
+function simScreenshot(name) {
+  const out = path.join(artifactsDir, `${phase}-${name}.png`);
+  execFileSync("xcrun", ["simctl", "io", udid, "screenshot", out], { stdio: "inherit" });
+  log(`Saved screenshot: ${path.basename(out)}`);
+  return out;
+}
+
+function takeSnapshot(name) {
+  const res = ad(["snapshot", "--raw", "--json", "--session", session], { allowFail: true });
+  if (res.status !== 0) {
+    log(`Snapshot ${name} failed: ${res.stderr?.trim()}`);
+    return null;
+  }
+  const outPath = path.join(artifactsDir, `${phase}-${name}.json`);
+  fs.writeFileSync(outPath, res.stdout, "utf8");
+  try {
+    return JSON.parse(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function nodes(snap) {
+  return snap?.data?.nodes ?? [];
+}
+
+function findById(snap, id) {
+  return nodes(snap).find((n) => n.identifier === id && n.rect);
+}
+
+function findByText(snap, text) {
+  return nodes(snap).find(
+    (n) =>
+      n.rect &&
+      (n.label === text ||
+        n.text === text ||
+        n.value === text ||
+        (typeof n.label === "string" && n.label.includes(text)) ||
+        (typeof n.text === "string" && n.text.includes(text))),
+  );
+}
+
+function pressNode(node, desc) {
+  const x = Math.round(node.rect.x + node.rect.width / 2);
+  const y = Math.round(node.rect.y + node.rect.height / 2);
+  log(`Pressing ${desc} at (${x}, ${y})`);
+  ad(["press", String(x), String(y), "--session", session]);
+}
+
+function dismissTransientModals(snap) {
+  const candidates = ["Open", "Continue", "Got it", "Allow", "Allow While Using App"];
+  for (const label of candidates) {
+    const btn = nodes(snap).find(
+      (n) => n.rect && n.type === "Button" && (n.label === label || n.text === label),
+    );
+    if (btn) {
+      log(`Dismissing modal button "${label}"`);
+      pressNode(btn, `modal:${label}`);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function waitForNode(desc, predicate, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastSnap = null;
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    attempt += 1;
+    lastSnap = takeSnapshot(`wait-${desc}-latest`);
+    if (lastSnap) {
+      const hit = predicate(lastSnap);
+      if (hit) return { snap: lastSnap, hit };
+      if (dismissTransientModals(lastSnap)) {
+        await sleep(1000);
+        continue;
+      }
+    }
+    if (attempt % 10 === 0) {
+      simScreenshot(`wait-${desc}-attempt-${attempt}`);
+    }
+    await sleep(1000);
+  }
+  simScreenshot(`timeout-${desc}`);
+  throw new Error(`Timed out waiting for ${desc} after ${timeoutMs}ms`);
+}
+
+function openWorkspaceDeepLink() {
+  const url = `paseo://h/${serverId}/workspace/${workspaceId}`;
+  log(`Opening workspace deep link: ${url}`);
+  execFileSync("xcrun", ["simctl", "openurl", udid, url], { stdio: "inherit" });
+}
+
+async function ensureOnWorkspace() {
+  log("Opening app session via agent-device...");
+  ad(
+    ["open", "sh.paseo.debug", "--platform", "ios", "--udid", udid, "--session", session],
+    { allowFail: true },
+  );
+  await sleep(3000);
+  const firstSnap = takeSnapshot("00-initial");
+  simScreenshot("00-initial");
+  if (firstSnap) dismissTransientModals(firstSnap);
+
+  openWorkspaceDeepLink();
+  await sleep(2000);
+
+  await waitForNode(
+    "workspace-ready",
+    (snap) => findById(snap, "workspace-explorer-toggle") || findById(snap, "workspace-header-menu-trigger"),
+    90_000,
+  );
+  simScreenshot("01-workspace-ready");
+}
+
+async function openFileFromExplorer(filename, tag) {
+  log(`Opening file from explorer: ${filename}`);
+  // Open explorer if Files tab or file row is not already visible
+  let snap = takeSnapshot(`before-open-${tag}`);
+  if (!findByText(snap, filename)) {
+    const tabFiles = findById(snap, "workspace-tab-files");
+    if (tabFiles) {
+      pressNode(tabFiles, "workspace-tab-files");
+      await sleep(1000);
+      snap = takeSnapshot(`after-tab-files-${tag}`);
+    }
+  }
+  if (!findByText(snap, filename)) {
+    const toggle = findById(snap, "workspace-explorer-toggle");
+    if (toggle) {
+      pressNode(toggle, "workspace-explorer-toggle");
+      const res = await waitForNode(
+        `files-tab-${tag}`,
+        (s) => findById(s, "workspace-tab-files") || findByText(s, filename),
+        20_000,
+      );
+      if (!findByText(res.snap, filename)) {
+        const tf = findById(res.snap, "workspace-tab-files");
+        if (tf) pressNode(tf, "workspace-tab-files");
+      }
+    }
+  }
+  const { hit: row } = await waitForNode(`file-row-${tag}`, (s) => findByText(s, filename), 25_000);
+  simScreenshot(`explorer-${tag}`);
+  pressNode(row, `file:${filename}`);
+  await sleep(1500);
+}
+
+function runOfficialAdTest(caseName) {
+  log(`Running official native-svg-preview.ios.ad for ${caseName}...`);
+  // Close interactive session first so agent-device test can own the simulator cleanly
+  ad(["close", "--session", session], { allowFail: true });
+  const adArtifacts = path.join(artifactsDir, `ad-${phase}-${caseName}`);
+  fs.mkdirSync(adArtifacts, { recursive: true });
+  const res = ad(
+    [
+      "test",
+      "packages/app/e2e/mobile/agent-device/native-svg-preview.ios.ad",
+      "--platform",
+      "ios",
+      "--udid",
+      udid,
+      "--metro-port",
+      metroPort,
+      "--timeout",
+      "60000",
+      "--artifacts-dir",
+      adArtifacts,
+    ],
+    { allowFail: true, timeout: 90_000 },
+  );
+  fs.writeFileSync(
+    path.join(adArtifacts, "runner.log"),
+    `EXIT: ${res.status}\n--- STDOUT ---\n${res.stdout}\n--- STDERR ---\n${res.stderr}\n`,
+    "utf8",
+  );
+  log(`native-svg-preview.ios.ad (${caseName}) exit=${res.status}`);
+  // Re-attach session
+  ad(
+    ["open", "sh.paseo.debug", "--platform", "ios", "--udid", udid, "--session", session],
+    { allowFail: true },
+  );
+  return res;
+}
+
+async function verifyWorkingFile(filename, tag) {
+  await openFileFromExplorer(filename, tag);
+  await waitForNode(`canvas-${tag}`, (s) => findById(s, "image-file-preview-canvas"), 20_000);
+  await waitForNode(
+    `zoom-in-${tag}`,
+    (s) => nodes(s).find((n) => n.rect && n.type === "Button" && n.label === "Zoom in"),
+    15_000,
+  );
+  await sleep(1000);
+  simScreenshot(`${tag}-initial`);
+  takeSnapshot(`${tag}-initial`);
+
+  // Manually zoom in and screenshot
+  const zoomSnap = takeSnapshot(`${tag}-pre-zoom`);
+  const zoomBtn = nodes(zoomSnap).find((n) => n.rect && n.type === "Button" && n.label === "Zoom in");
+  if (zoomBtn) {
+    pressNode(zoomBtn, "Zoom in");
+    await sleep(1000);
+    simScreenshot(`${tag}-zoomed`);
+    const resetSnap = takeSnapshot(`${tag}-post-zoom`);
+    const resetBtn = nodes(resetSnap).find((n) => n.rect && n.type === "Button" && n.label === "Reset view");
+    if (resetBtn) {
+      pressNode(resetBtn, "Reset view");
+      await sleep(1000);
+      simScreenshot(`${tag}-reset`);
+    }
+  }
+
+  // Run the PR's actual native-svg-preview.ios.ad script
+  const adRes = runOfficialAdTest(tag);
+  if (adRes.status !== 0) {
+    throw new Error(`Official native-svg-preview.ios.ad failed for ${filename}:\n${adRes.stdout}\n${adRes.stderr}`);
+  }
+  log(`PASS ${tag} (${filename})`);
+}
+
+async function verifyBrokenSvgControl(filename, tag) {
+  await openFileFromExplorer(filename, tag);
+  await sleep(8000);
+  simScreenshot(`${tag}-expected-blank`);
+  const snap = takeSnapshot(`${tag}-expected-blank`);
+  const hasCanvas = Boolean(findById(snap, "image-file-preview-canvas"));
+  log(`Before-fix control (${filename}): hasCanvas=${hasCanvas}`);
+  const adRes = runOfficialAdTest(tag);
+  log(`Before-fix control native-svg-preview.ios.ad exit=${adRes.status} (expected non-zero)`);
+  if (hasCanvas || adRes.status === 0) {
+    throw new Error(`Expected before-fix control to fail on ${filename}, but hasCanvas=${hasCanvas}, adExit=${adRes.status}`);
+  }
+  log(`PASS before-fix control reproduced blank SVG preview on iOS Simulator!`);
+}
+
+async function main() {
+  const summary = { phase, results: [] };
+  try {
+    await ensureOnWorkspace();
+
+    if (phase === "pr-9094") {
+      await verifyWorkingFile("native-preview.svg", "01-svg-explicit");
+      summary.results.push({ file: "native-preview.svg", case: "explicit-width-height", status: "PASS" });
+
+      await verifyWorkingFile("native-preview-viewbox.svg", "02-svg-viewbox");
+      summary.results.push({ file: "native-preview-viewbox.svg", case: "viewbox-only", status: "PASS" });
+
+      await verifyWorkingFile("icon.png", "03-png-raster");
+      summary.results.push({ file: "icon.png", case: "raster-regression", status: "PASS" });
+
+      // Switch back to native-preview.svg to verify cached file preview
+      await verifyWorkingFile("native-preview.svg", "04-svg-reopened-cached");
+      summary.results.push({ file: "native-preview.svg", case: "reopened-cached", status: "PASS" });
+    } else if (phase === "before-fix") {
+      await verifyBrokenSvgControl("native-preview.svg", "01-svg-before-fix");
+      summary.results.push({ file: "native-preview.svg", case: "reproduces-blank-before-fix", status: "PASS" });
+
+      // Confirm raster PNG still works before the fix
+      await verifyWorkingFile("icon.png", "02-png-before-fix");
+      summary.results.push({ file: "icon.png", case: "raster-works-before-fix", status: "PASS" });
+    } else {
+      throw new Error(`Unknown VERIFY_PHASE: ${phase}`);
+    }
+  } finally {
+    ad(["close", "--session", session], { allowFail: true });
+    fs.writeFileSync(path.join(artifactsDir, `summary-${phase}.json`), JSON.stringify(summary, null, 2));
+  }
+  log(`ALL CHECKS PASSED for phase=${phase}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  try {
+    simScreenshot("fatal-error");
+    takeSnapshot("fatal-error");
+  } catch {}
+  process.exit(1);
+});
