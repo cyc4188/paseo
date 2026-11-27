@@ -141,6 +141,7 @@ jobs:
           PASEO_HOME="/tmp/paseo-verify-home"
           rm -rf "$PASEO_HOME"
           mkdir -p "$PASEO_HOME"
+          printf '{"version":1,"speech":{"providers":{"dictationStt":{"provider":"local","enabled":false}}}}\n' > "$PASEO_HOME/config.json"
           PASEO_HOME="$PASEO_HOME" PASEO_LISTEN="127.0.0.1:6768" PASEO_SKIP_DEV_SERVER_BUILD=1 \
             ./scripts/dev-daemon.sh > artifacts/daemon.log 2>&1 &
           echo "DAEMON_PID=$!" >> "$GITHUB_ENV"
@@ -186,27 +187,26 @@ jobs:
           mkdir -p "$AGENT_DEVICE_STATE_DIR"
 
           AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
-            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 180000
+            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 360000
 
-          (
-            cd packages/app
-            exec env -u CI APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
-              npx expo start --port 8081
-          ) </dev/null > artifacts/metro-pr-9094.log 2>&1 &
-          METRO_PID=$!
-          trap 'kill "$METRO_PID" 2>/dev/null || true' EXIT
+          METRO_JSON=$(
+            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
+            AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+            agent-device metro prepare \
+              --project-root "${PWD}/packages/app" \
+              --kind expo \
+              --port 8081 \
+              --public-base-url "http://127.0.0.1:8081" \
+              --json
+          )
+          echo "$METRO_JSON" | tee artifacts/metro-pr-9094.json
+          METRO_PID=$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.data?.started ? d.data.pid : 0)' "$METRO_JSON")
+          trap 'if [ "${METRO_PID:-0}" -gt 0 ]; then pkill -TERM -P "$METRO_PID" 2>/dev/null || true; kill -TERM "$METRO_PID" 2>/dev/null || true; fi' EXIT
 
-          for i in $(seq 1 90); do
-            if curl -fsS http://localhost:8081/status 2>/dev/null | grep -q "packager-status:running"; then
-              echo "Metro is running (PID $METRO_PID)!"
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS http://localhost:8081/status
+          curl -fsS http://127.0.0.1:8081/status || curl -fsS http://localhost:8081/status
           lsof -nP -iTCP:8081 -sTCP:LISTEN || true
 
-          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081"
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
           sleep 5
 
           AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" node scripts/verify-pr-9094-ios.mjs
@@ -223,25 +223,25 @@ jobs:
             packages/app/src/components/zoomable-viewport/image.tsx
 
           xcrun simctl terminate "$SIM_UDID" sh.paseo.debug || true
+          rm -rf packages/app/.expo /tmp/metro-* "${TMPDIR:-/tmp}"/metro-* 2>/dev/null || true
 
-          (
-            cd packages/app
-            exec env -u CI APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
-              npx expo start --clear --port 8081
-          ) </dev/null > artifacts/metro-before-fix.log 2>&1 &
-          NEW_METRO_PID=$!
-          trap 'kill "$NEW_METRO_PID" 2>/dev/null || true' EXIT
+          METRO_JSON=$(
+            APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
+            AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+            agent-device metro prepare \
+              --project-root "${PWD}/packages/app" \
+              --kind expo \
+              --port 8081 \
+              --public-base-url "http://127.0.0.1:8081" \
+              --json
+          )
+          echo "$METRO_JSON" | tee artifacts/metro-before-fix.json
+          NEW_METRO_PID=$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.data?.started ? d.data.pid : 0)' "$METRO_JSON")
+          trap 'if [ "${NEW_METRO_PID:-0}" -gt 0 ]; then pkill -TERM -P "$NEW_METRO_PID" 2>/dev/null || true; kill -TERM "$NEW_METRO_PID" 2>/dev/null || true; fi' EXIT
 
-          for i in $(seq 1 90); do
-            if curl -fsS http://localhost:8081/status 2>/dev/null | grep -q "packager-status:running"; then
-              echo "Metro (before-fix) is running (PID $NEW_METRO_PID)!"
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS http://localhost:8081/status
+          curl -fsS http://127.0.0.1:8081/status || curl -fsS http://localhost:8081/status
 
-          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081"
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
           sleep 5
 
           node scripts/verify-pr-9094-ios.mjs
