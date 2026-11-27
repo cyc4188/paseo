@@ -233,6 +233,25 @@ async function ensureOnWorkspace() {
     120_000,
   );
   simScreenshot("01-workspace-ready");
+
+  // Expo Dev Client's floating Tools gear button can sit directly on top of the
+  // top-right workspace-explorer-toggle button. Drag it down to the bottom corner.
+  const readySnap = takeSnapshot("01-workspace-ready");
+  const gear = findById(readySnap, "gearshape.fill");
+  if (gear && gear.rect && gear.rect.y < 250) {
+    const gx = Math.round(gear.rect.x + gear.rect.width / 2);
+    const gy = Math.round(gear.rect.y + gear.rect.height / 2);
+    log(`Moving floating Expo Tools button from (${gx}, ${gy}) to (${gx}, 750)`);
+    ad(["swipe", String(gx), String(gy), String(gx), "750", "--session", session], { allowFail: true });
+    await sleep(1000);
+    // If swipe triggered the Dev Menu sheet instead of dragging, dismiss it
+    const afterGear = takeSnapshot("01b-after-gear-move");
+    if (afterGear && isExpoDevMenuOpen(afterGear)) {
+      dismissTransientModals(afterGear);
+      await sleep(1000);
+    }
+    simScreenshot("01b-after-gear-move");
+  }
 }
 
 async function openFileFromExplorer(filename, tag) {
@@ -250,7 +269,16 @@ async function openFileFromExplorer(filename, tag) {
   if (!findByText(snap, filename)) {
     const toggle = findById(snap, "workspace-explorer-toggle");
     if (toggle) {
-      pressNode(toggle, "workspace-explorer-toggle");
+      // Press using semantic id selector first, falling back to uncovered top edge
+      const pressById = ad(["press", 'id="workspace-explorer-toggle"', "--session", session], {
+        allowFail: true,
+      });
+      if (pressById.status !== 0) {
+        const tx = Math.round(toggle.rect.x + toggle.rect.width / 2);
+        const ty = Math.round(toggle.rect.y + 8);
+        log(`Pressing workspace-explorer-toggle top edge at (${tx}, ${ty})`);
+        ad(["press", String(tx), String(ty), "--session", session]);
+      }
       const res = await waitForNode(
         `files-tab-${tag}`,
         (s) => findById(s, "workspace-tab-files") || findByText(s, filename),
