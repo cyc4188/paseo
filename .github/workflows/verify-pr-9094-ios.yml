@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify-ios-svg:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout PR 9094 verification branch
