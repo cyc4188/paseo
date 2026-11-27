@@ -144,48 +144,67 @@ async function ensureOnWorkspace() {
     { allowFail: true },
   );
   await sleep(2000);
+
+  const metroDevUrl = `paseo://expo-development-client/?url=${encodeURIComponent(`http://127.0.0.1:${metroPort}`)}`;
+  log(`Opening Expo dev client URL: ${metroDevUrl}`);
+  execFileSync("xcrun", ["simctl", "openurl", udid, metroDevUrl], { stdio: "inherit" });
+  await sleep(2000);
   const firstSnap = takeSnapshot("00-initial");
   simScreenshot("00-initial");
   if (firstSnap) dismissTransientModals(firstSnap);
 
-  // Wait for Expo Dev Launcher to finish downloading and booting the JS bundle first.
-  const isDevLauncher = (snap) =>
+  const isDevLauncherOrAlert = (snap) =>
     nodes(snap).some(
       (n) =>
         (typeof n.role === "string" && n.role.includes("DevLauncher")) ||
         n.label === "DEVELOPMENT SERVERS" ||
-        n.label === "Enter URL manually",
+        n.label === "Enter URL manually" ||
+        n.label === "Development Build" ||
+        (typeof n.label === "string" && n.label.includes("Open in")) ||
+        (n.type === "Button" && n.label === "Open"),
     );
 
+  // Wait for Expo Dev Launcher to finish booting the Paseo JS app.
   await waitForNode(
     "js-bundle-loaded",
     (snap) => {
-      if (isDevLauncher(snap)) return null;
-      return nodes(snap).length > 3 ? snap : null;
+      if (isDevLauncherOrAlert(snap)) return null;
+      // Must have real Paseo UI elements (not empty splash screen)
+      const meaningful = nodes(snap).filter(
+        (n) => n.identifier || (n.type === "Button" && n.label) || (n.type === "StaticText" && n.label),
+      );
+      return meaningful.length >= 2 ? snap : null;
     },
     180_000,
   );
   simScreenshot("00b-bundle-loaded");
   takeSnapshot("00b-bundle-loaded");
 
-  // Now open the workspace deep link
-  openWorkspaceDeepLink();
-  await sleep(2000);
+  // Check if we are already on the workspace, otherwise open workspace deep link
+  const loadedSnap = takeSnapshot("00c-check-workspace");
+  if (
+    !findById(loadedSnap, "workspace-explorer-toggle") &&
+    !findById(loadedSnap, "workspace-header-menu-trigger")
+  ) {
+    openWorkspaceDeepLink();
+    await sleep(2000);
+  }
 
-  let retriedLink = false;
+  let clickedWsRow = false;
   await waitForNode(
     "workspace-ready",
     (snap) => {
+      if (isDevLauncherOrAlert(snap)) return null;
       const ready = findById(snap, "workspace-explorer-toggle") || findById(snap, "workspace-header-menu-trigger");
       if (ready) return ready;
       const wsRow = findByText(snap, "paseo-svg-workspace");
-      if (wsRow && !retriedLink) {
-        retriedLink = true;
+      if (wsRow && !clickedWsRow) {
+        clickedWsRow = true;
         pressNode(wsRow, "workspace-row:paseo-svg-workspace");
       }
       return null;
     },
-    90_000,
+    120_000,
   );
   simScreenshot("01-workspace-ready");
 }
