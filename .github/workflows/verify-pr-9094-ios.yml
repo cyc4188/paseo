@@ -190,22 +190,23 @@ jobs:
 
           (
             cd packages/app
-            exec env APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
-              npx expo start --port 8081 --localhost
+            exec env -u CI APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
+              npx expo start --port 8081
           ) </dev/null > artifacts/metro-pr-9094.log 2>&1 &
           METRO_PID=$!
           trap 'kill "$METRO_PID" 2>/dev/null || true' EXIT
 
           for i in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
+            if curl -fsS http://localhost:8081/status 2>/dev/null | grep -q "packager-status:running"; then
               echo "Metro is running (PID $METRO_PID)!"
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8081/status
+          curl -fsS http://localhost:8081/status
+          lsof -nP -iTCP:8081 -sTCP:LISTEN || true
 
-          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081"
           sleep 5
 
           AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" node scripts/verify-pr-9094-ios.mjs
@@ -225,22 +226,22 @@ jobs:
 
           (
             cd packages/app
-            exec env APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
-              npx expo start --clear --port 8081 --localhost
+            exec env -u CI APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
+              npx expo start --clear --port 8081
           ) </dev/null > artifacts/metro-before-fix.log 2>&1 &
           NEW_METRO_PID=$!
           trap 'kill "$NEW_METRO_PID" 2>/dev/null || true' EXIT
 
           for i in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:8081/status 2>/dev/null | grep -q "packager-status:running"; then
+            if curl -fsS http://localhost:8081/status 2>/dev/null | grep -q "packager-status:running"; then
               echo "Metro (before-fix) is running (PID $NEW_METRO_PID)!"
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8081/status
+          curl -fsS http://localhost:8081/status
 
-          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081"
+          xcrun simctl openurl "$SIM_UDID" "paseo://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8081"
           sleep 5
 
           node scripts/verify-pr-9094-ios.mjs
