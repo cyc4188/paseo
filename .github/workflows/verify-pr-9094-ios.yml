@@ -124,6 +124,14 @@ jobs:
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
           xcrun simctl spawn "$SIM_UDID" defaults write sh.paseo.debug EXDevMenuIsOnboardingFinished -bool YES
 
+      - name: Prepare agent-device iOS runner
+        run: |
+          AGENT_DEVICE_STATE_DIR="${PWD}/.dev/agent-device-e2e"
+          echo "AGENT_DEVICE_STATE_DIR=$AGENT_DEVICE_STATE_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$AGENT_DEVICE_STATE_DIR"
+          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 360000
+
       - name: Prepare fixture workspace, start Paseo daemon, and seed workspace
         run: |
           WS_DIR="/tmp/paseo-svg-workspace"
@@ -141,7 +149,6 @@ jobs:
           PASEO_HOME="/tmp/paseo-verify-home"
           rm -rf "$PASEO_HOME"
           mkdir -p "$PASEO_HOME"
-          printf '{"version":1,"speech":{"providers":{"dictationStt":{"provider":"local","enabled":false}}}}\n' > "$PASEO_HOME/config.json"
           PASEO_HOME="$PASEO_HOME" PASEO_LISTEN="127.0.0.1:6768" PASEO_SKIP_DEV_SERVER_BUILD=1 \
             ./scripts/dev-daemon.sh > artifacts/daemon.log 2>&1 &
           echo "DAEMON_PID=$!" >> "$GITHUB_ENV"
@@ -177,18 +184,11 @@ jobs:
           echo "PASEO_SERVER_ID=$SERVER_ID" >> "$GITHUB_ENV"
           echo "PASEO_WORKSPACE_ID=$WORKSPACE_ID" >> "$GITHUB_ENV"
 
-      - name: Prepare agent-device iOS runner and run PR 9094 iOS Simulator verification
+      - name: Run PR 9094 iOS Simulator verification
         env:
           VERIFY_PHASE: pr-9094
           METRO_PORT: "8081"
         run: |
-          AGENT_DEVICE_STATE_DIR="${PWD}/.dev/agent-device-e2e"
-          echo "AGENT_DEVICE_STATE_DIR=$AGENT_DEVICE_STATE_DIR" >> "$GITHUB_ENV"
-          mkdir -p "$AGENT_DEVICE_STATE_DIR"
-
-          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
-            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 360000
-
           METRO_JSON=$(
             APP_VARIANT=development EXPO_PUBLIC_LOCAL_DAEMON=localhost:6768 BROWSER=none \
             AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
