@@ -123,6 +123,7 @@ jobs:
           test -d "$APP_PATH"
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
           xcrun simctl spawn "$SIM_UDID" defaults write sh.paseo.debug EXDevMenuIsOnboardingFinished -bool YES
+          xcrun simctl spawn "$SIM_UDID" defaults write sh.paseo.debug EXDevMenuShowsAtLaunch -bool NO
 
       - name: Prepare agent-device iOS runner
         run: |

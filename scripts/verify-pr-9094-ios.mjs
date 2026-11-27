@@ -92,7 +92,26 @@ function pressNode(node, desc) {
   ad(["press", String(x), String(y), "--session", session]);
 }
 
+function isExpoDevMenuOpen(snap) {
+  return nodes(snap).some(
+    (n) =>
+      (typeof n.label === "string" && n.label.startsWith("Runtime version:")) ||
+      n.label === "Source code explorer" ||
+      n.label === "Toggle performance monitor",
+  );
+}
+
 function dismissTransientModals(snap) {
+  if (isExpoDevMenuOpen(snap)) {
+    const closeBtn = nodes(snap).find(
+      (n) => n.rect && n.type === "Button" && (n.identifier === "xmark" || n.label === "Close"),
+    );
+    if (closeBtn) {
+      log("Dismissing Expo Dev Menu sheet via Close/xmark button");
+      pressNode(closeBtn, "expo-dev-menu:Close");
+      return true;
+    }
+  }
   const candidates = ["Open", "Continue", "Got it", "Allow", "Allow While Using App"];
   for (const label of candidates) {
     const btn = nodes(snap).find(
@@ -156,7 +175,6 @@ async function ensureOnWorkspace() {
   const isDevLauncherOrAlert = (snap) =>
     nodes(snap).some(
       (n) =>
-        (typeof n.role === "string" && n.role.includes("DevLauncher")) ||
         n.label === "DEVELOPMENT SERVERS" ||
         n.label === "Enter URL manually" ||
         n.label === "Development Build" ||
@@ -194,7 +212,7 @@ async function ensureOnWorkspace() {
   await waitForNode(
     "workspace-ready",
     (snap) => {
-      if (isDevLauncherOrAlert(snap)) return null;
+      if (isDevLauncherOrAlert(snap) || isExpoDevMenuOpen(snap)) return null;
       const ready = findById(snap, "workspace-explorer-toggle") || findById(snap, "workspace-header-menu-trigger");
       if (ready) return ready;
       const wsRow = findByText(snap, "paseo-svg-workspace");
