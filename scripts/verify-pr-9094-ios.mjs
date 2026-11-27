@@ -296,10 +296,26 @@ async function openFileFromExplorer(filename, tag) {
   await sleep(1500);
 }
 
+async function closePreviewSheet(tag) {
+  const snap = takeSnapshot(`before-close-${tag}`);
+  if (!snap) return;
+  const closeBtn = nodes(snap).find(
+    (n) => n.rect && n.type === "Button" && n.label === "Close" && n.rect.y < 200,
+  );
+  if (closeBtn) {
+    pressNode(closeBtn, `preview-close:${tag}`);
+    await waitForNode(
+      `sheet-closed-${tag}`,
+      (s) => (!findById(s, "image-file-preview") ? s : null),
+      15_000,
+    );
+  }
+}
+
 function runOfficialAdTest(caseName) {
   log(`Running official native-svg-preview.ios.ad for ${caseName}...`);
-  // Close interactive session first so agent-device test can own the simulator cleanly
-  ad(["close", "--session", session], { allowFail: true });
+  // Do NOT call `agent-device close --session` before this: closing a session terminates the app
+  // and loses the open file preview sheet that native-svg-preview.ios.ad expects to be open.
   const adArtifacts = path.join(artifactsDir, `ad-${phase}-${caseName}`);
   fs.mkdirSync(adArtifacts, { recursive: true });
   const res = ad(
@@ -321,15 +337,10 @@ function runOfficialAdTest(caseName) {
     "utf8",
   );
   log(`native-svg-preview.ios.ad (${caseName}) exit=${res.status}`);
-  // Re-attach session
-  ad(
-    ["open", "sh.paseo.debug", "--platform", "ios", "--udid", udid, "--session", session],
-    { allowFail: true },
-  );
   return res;
 }
 
-async function verifyWorkingFile(filename, tag) {
+async function verifyWorkingFile(filename, tag, { closeAfter = true, runAd = false } = {}) {
   await openFileFromExplorer(filename, tag);
   await waitForNode(`canvas-${tag}`, (s) => findById(s, "image-file-preview-canvas"), 20_000);
   await waitForNode(
@@ -339,28 +350,48 @@ async function verifyWorkingFile(filename, tag) {
   );
   await sleep(1000);
   simScreenshot(`${tag}-initial`);
-  takeSnapshot(`${tag}-initial`);
-
-  // Manually zoom in and screenshot
-  const zoomSnap = takeSnapshot(`${tag}-pre-zoom`);
-  const zoomBtn = nodes(zoomSnap).find((n) => n.rect && n.type === "Button" && n.label === "Zoom in");
-  if (zoomBtn) {
-    pressNode(zoomBtn, "Zoom in");
-    await sleep(1000);
-    simScreenshot(`${tag}-zoomed`);
-    const resetSnap = takeSnapshot(`${tag}-post-zoom`);
-    const resetBtn = nodes(resetSnap).find((n) => n.rect && n.type === "Button" && n.label === "Reset view");
-    if (resetBtn) {
-      pressNode(resetBtn, "Reset view");
-      await sleep(1000);
-      simScreenshot(`${tag}-reset`);
-    }
+  const initSnap = takeSnapshot(`${tag}-initial`);
+  const imgNode = findById(initSnap, "image-file-preview-image");
+  const initReset = nodes(initSnap).find((n) => n.type === "Button" && n.label === "Reset view");
+  log(
+    `${tag} initial: imageRect=${JSON.stringify(imgNode?.rect ?? null)}, ResetView.enabled=${initReset?.enabled}`,
+  );
+  if (!imgNode || !imgNode.rect || imgNode.rect.width <= 0 || imgNode.rect.height <= 0) {
+    throw new Error(`${tag}: image-file-preview-image missing or zero-sized`);
   }
 
-  // Run the PR's actual native-svg-preview.ios.ad script
-  const adRes = runOfficialAdTest(tag);
-  if (adRes.status !== 0) {
-    throw new Error(`Official native-svg-preview.ios.ad failed for ${filename}:\n${adRes.stdout}\n${adRes.stderr}`);
+  // Zoom in -> assert Reset view becomes enabled -> Reset view -> assert Reset view becomes disabled
+  const zoomBtn = nodes(initSnap).find((n) => n.rect && n.type === "Button" && n.label === "Zoom in");
+  if (!zoomBtn) throw new Error(`${tag}: Zoom in button not found`);
+  pressNode(zoomBtn, "Zoom in");
+  const { snap: postZoomSnap } = await waitForNode(
+    `reset-enabled-${tag}`,
+    (s) =>
+      nodes(s).find((n) => n.rect && n.type === "Button" && n.label === "Reset view" && n.enabled === true),
+    10_000,
+  );
+  await sleep(500);
+  simScreenshot(`${tag}-zoomed`);
+
+  const resetBtn = nodes(postZoomSnap).find((n) => n.rect && n.type === "Button" && n.label === "Reset view");
+  pressNode(resetBtn, "Reset view");
+  await waitForNode(
+    `reset-disabled-${tag}`,
+    (s) =>
+      nodes(s).find((n) => n.rect && n.type === "Button" && n.label === "Reset view" && n.enabled === false),
+    10_000,
+  );
+  await sleep(500);
+  simScreenshot(`${tag}-reset`);
+
+  if (runAd) {
+    const adRes = runOfficialAdTest(tag);
+    if (adRes.status !== 0) {
+      throw new Error(`Official native-svg-preview.ios.ad failed for ${filename}:\n${adRes.stdout}\n${adRes.stderr}`);
+    }
+  } else if (closeAfter) {
+    await closePreviewSheet(tag);
+    await sleep(500);
   }
   log(`PASS ${tag} (${filename})`);
 }
@@ -371,12 +402,15 @@ async function verifyBrokenSvgControl(filename, tag) {
   simScreenshot(`${tag}-expected-blank`);
   const snap = takeSnapshot(`${tag}-expected-blank`);
   const hasCanvas = Boolean(findById(snap, "image-file-preview-canvas"));
-  log(`Before-fix control (${filename}): hasCanvas=${hasCanvas}`);
-  const adRes = runOfficialAdTest(tag);
-  log(`Before-fix control native-svg-preview.ios.ad exit=${adRes.status} (expected non-zero)`);
-  if (hasCanvas || adRes.status === 0) {
-    throw new Error(`Expected before-fix control to fail on ${filename}, but hasCanvas=${hasCanvas}, adExit=${adRes.status}`);
+  const hasZoomIn = Boolean(nodes(snap).find((n) => n.type === "Button" && n.label === "Zoom in"));
+  log(`Before-fix control (${filename}): hasCanvas=${hasCanvas}, hasZoomIn=${hasZoomIn}`);
+  if (hasCanvas || hasZoomIn) {
+    throw new Error(
+      `Expected before-fix control to show blank preview on ${filename}, but hasCanvas=${hasCanvas}, hasZoomIn=${hasZoomIn}`,
+    );
   }
+  await closePreviewSheet(tag);
+  await sleep(500);
   log(`PASS before-fix control reproduced blank SVG preview on iOS Simulator!`);
 }
 
@@ -386,24 +420,28 @@ async function main() {
     await ensureOnWorkspace();
 
     if (phase === "pr-9094") {
-      await verifyWorkingFile("native-preview.svg", "01-svg-explicit");
+      await verifyWorkingFile("native-preview.svg", "01-svg-explicit", { closeAfter: true });
       summary.results.push({ file: "native-preview.svg", case: "explicit-width-height", status: "PASS" });
 
-      await verifyWorkingFile("native-preview-viewbox.svg", "02-svg-viewbox");
+      await verifyWorkingFile("native-preview-viewbox.svg", "02-svg-viewbox", { closeAfter: true });
       summary.results.push({ file: "native-preview-viewbox.svg", case: "viewbox-only", status: "PASS" });
 
-      await verifyWorkingFile("icon.png", "03-png-raster");
+      await verifyWorkingFile("icon.png", "03-png-raster", { closeAfter: true });
       summary.results.push({ file: "icon.png", case: "raster-regression", status: "PASS" });
 
-      // Switch back to native-preview.svg to verify cached file preview
-      await verifyWorkingFile("native-preview.svg", "04-svg-reopened-cached");
-      summary.results.push({ file: "native-preview.svg", case: "reopened-cached", status: "PASS" });
+      // Reopen native-preview.svg (cached file preview) and also execute official native-svg-preview.ios.ad
+      await verifyWorkingFile("native-preview.svg", "04-svg-reopened-cached", { closeAfter: false, runAd: true });
+      summary.results.push({
+        file: "native-preview.svg",
+        case: "reopened-cached-and-official-ios-ad",
+        status: "PASS",
+      });
     } else if (phase === "before-fix") {
       await verifyBrokenSvgControl("native-preview.svg", "01-svg-before-fix");
       summary.results.push({ file: "native-preview.svg", case: "reproduces-blank-before-fix", status: "PASS" });
 
       // Confirm raster PNG still works before the fix
-      await verifyWorkingFile("icon.png", "02-png-before-fix");
+      await verifyWorkingFile("icon.png", "02-png-before-fix", { closeAfter: false, runAd: true });
       summary.results.push({ file: "icon.png", case: "raster-works-before-fix", status: "PASS" });
     } else {
       throw new Error(`Unknown VERIFY_PHASE: ${phase}`);
