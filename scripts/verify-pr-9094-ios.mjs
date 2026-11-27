@@ -178,6 +178,7 @@ async function ensureOnWorkspace() {
         n.label === "DEVELOPMENT SERVERS" ||
         n.label === "Enter URL manually" ||
         n.label === "Development Build" ||
+        (typeof n.label === "string" && n.label.startsWith("Bundling")) ||
         (typeof n.label === "string" && n.label.includes("Open in")) ||
         (n.type === "Button" && n.label === "Open"),
     );
@@ -186,12 +187,14 @@ async function ensureOnWorkspace() {
   await waitForNode(
     "js-bundle-loaded",
     (snap) => {
-      if (isDevLauncherOrAlert(snap)) return null;
-      // Must have real Paseo UI elements (not empty splash screen)
-      const meaningful = nodes(snap).filter(
-        (n) => n.identifier || (n.type === "Button" && n.label) || (n.type === "StaticText" && n.label),
+      if (isDevLauncherOrAlert(snap) || isExpoDevMenuOpen(snap)) return null;
+      // Must see actual Paseo UI (e.g., menu-button, workspace header, or home screen)
+      return (
+        findById(snap, "menu-button") ||
+        findById(snap, "workspace-explorer-toggle") ||
+        findById(snap, "workspace-header-menu-trigger") ||
+        findByText(snap, "Add a project")
       );
-      return meaningful.length >= 2 ? snap : null;
     },
     180_000,
   );
@@ -205,10 +208,11 @@ async function ensureOnWorkspace() {
     !findById(loadedSnap, "workspace-header-menu-trigger")
   ) {
     openWorkspaceDeepLink();
-    await sleep(2000);
+    await sleep(3000);
   }
 
   let clickedWsRow = false;
+  let deepLinkRetries = 0;
   await waitForNode(
     "workspace-ready",
     (snap) => {
@@ -219,6 +223,10 @@ async function ensureOnWorkspace() {
       if (wsRow && !clickedWsRow) {
         clickedWsRow = true;
         pressNode(wsRow, "workspace-row:paseo-svg-workspace");
+      } else if (findByText(snap, "Add a project") && deepLinkRetries < 3) {
+        deepLinkRetries += 1;
+        log(`Still on home screen; retrying workspace deep link (${deepLinkRetries}/3)`);
+        openWorkspaceDeepLink();
       }
       return null;
     },
