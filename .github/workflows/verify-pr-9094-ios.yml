@@ -129,8 +129,19 @@ jobs:
           AGENT_DEVICE_STATE_DIR="${PWD}/.dev/agent-device-e2e"
           echo "AGENT_DEVICE_STATE_DIR=$AGENT_DEVICE_STATE_DIR" >> "$GITHUB_ENV"
           mkdir -p "$AGENT_DEVICE_STATE_DIR"
-          AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
-            agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 360000
+          sleep 5
+          ok=0
+          for attempt in 1 2 3; do
+            echo "Preparing agent-device iOS runner (attempt $attempt/3)..."
+            if AGENT_DEVICE_STATE_DIR="$AGENT_DEVICE_STATE_DIR" \
+              agent-device prepare ios-runner --platform ios --udid "$SIM_UDID" --timeout 300000; then
+              ok=1
+              break
+            fi
+            cp -R "$AGENT_DEVICE_STATE_DIR" "artifacts/agent-device-prepare-attempt-${attempt}" 2>/dev/null || true
+            sleep 5
+          done
+          test "$ok" -eq 1
 
       - name: Prepare fixture workspace, start Paseo daemon, and seed workspace
         run: |
